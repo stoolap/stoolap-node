@@ -25,6 +25,10 @@ A C compiler is required to build the thin N-API addon on install (compiled auto
 - **Linux**: `sudo apt-get install build-essential` (or equivalent)
 - **Windows**: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++"
 
+### Upgrading to 0.5.2
+
+The driver ships engine 0.5.2. A file database that 0.5.2 has opened does not open in 0.5.1 or earlier (its manifest moves to version 9), so copy the database directory before the upgrade if you may need to go back. Several statements that answered NULL or ignored a value in 0.5.1 are errors in 0.5.2: a positional parameter the statement has no slot for, a double-quoted word that is not a column name, arithmetic or `SUM` on text, a `CAST` that cannot convert, an unknown `PRAGMA`. `KEY` is a reserved word; write a column of that name as `"key"`. The engine's release notes list every change: https://github.com/stoolap/stoolap/releases/tag/v0.5.2
+
 ## Quick Start
 
 ```js
@@ -138,14 +142,14 @@ File-based databases persist data to disk using WAL (Write-Ahead Logging) and an
 ```js
 const db = await Database.open('./mydata');
 
-await db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)');
+await db.exec('CREATE TABLE kv (name TEXT UNIQUE, value TEXT)');
 await db.execute('INSERT INTO kv VALUES ($1, $2)', ['hello', 'world']);
 await db.close();
 
 // Reopen: data is still there
 const db2 = await Database.open('./mydata');
-const row = await db2.queryOne('SELECT * FROM kv WHERE key = $1', ['hello']);
-// { key: 'hello', value: 'world' }
+const row = await db2.queryOne('SELECT * FROM kv WHERE name = $1', ['hello']);
+// { name: 'hello', value: 'world' }
 await db2.close();
 ```
 
@@ -431,6 +435,8 @@ db.querySync(
 
 Synchronous ad hoc statements pass named parameters to the engine as they are: the SQL is not rewritten, a `:name` inside a string literal is left alone, a name used twice is bound once, keys the SQL does not mention are ignored and a name the object lacks is an error. A prepared statement, and the asynchronous ad hoc methods, resolve `:name` placeholders in the driver and bind by position, which is the engine's fastest path.
 
+A positional array must hold exactly as many values as the statement has slots: too few and too many are both errors (`statement takes 1 parameters but 2 were given`).
+
 ### Error Handling
 
 All methods throw on errors (invalid SQL, constraint violations, etc.):
@@ -438,7 +444,7 @@ All methods throw on errors (invalid SQL, constraint violations, etc.):
 ```js
 // Async
 try {
-  await db.execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+  await db.execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (err) {
   console.error(err.message);
 }
@@ -451,6 +457,8 @@ try {
 }
 ```
 
+Errors are plain `Error` objects carrying the engine's message; the C API gives the driver no error code, so the message is all there is to branch on. Two messages matter for concurrent writers. A statement that meets a row another open transaction has changed fails with a message beginning `write conflict:`; the transaction stays open and can be rolled back and retried. A `commit()` the engine refuses (a primary key or unique check that another commit won, for example) has already rolled the transaction back: the `Transaction` is closed and a new one has to be begun.
+
 ### Supported Types
 
 | JavaScript | Stoolap | Notes |
@@ -461,10 +469,12 @@ try {
 | `boolean` | `BOOLEAN` | |
 | `null` / `undefined` | `NULL` | |
 | `BigInt` | `INTEGER` | Exact over the full 64-bit range |
-| `Date` | `TIMESTAMP` | Milliseconds; the engine's microseconds are floored |
+| `Date` | `TIMESTAMP` | Milliseconds; the engine's microseconds are floored. See the note below for years before 1677 or after 2262 |
 | `Float32Array` | `VECTOR(N)` | Returned as `Float32Array` |
 | `Buffer` | `TEXT` (UTF-8) | |
 | `Object` / `Array` | `JSON` (stringified) | |
+
+The engine stores a `TIMESTAMP` from year 0000 to 9999, but its C API carries a timestamp as nanoseconds in a 64-bit integer, which reaches only from 1677-09-21 to 2262-04-11. A `Date` outside that range is bound as ISO 8601 text (`1500-06-15T12:00:00.123Z`), which the engine reads into a `TIMESTAMP` column and in `CAST($1 AS TIMESTAMP)`. A stored timestamp outside that range comes back as a `string` holding its RFC 3339 text (`1500-06-15T12:00:00.123456+00:00`), not as a `Date`: the result carries no column type, so the driver cannot tell such a cell from a `TEXT` value. Check `instanceof Date` when a column may hold such times.
 
 ### Vector Support
 

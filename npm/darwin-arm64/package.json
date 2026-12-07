@@ -1,6 +1,6 @@
 {
   "name": "@stoolap/lib-darwin-arm64",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "main": "libstoolap.dylib",
   "files": [
     "libstoolap.dylib"

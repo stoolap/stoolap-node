@@ -517,10 +517,7 @@ describe("Error handling", () => {
           1,
           null,
         ]),
-      (err) => {
-        assert.ok(err.message.length > 0);
-        return true;
-      },
+      /not null constraint failed for column name/,
     );
   });
 
@@ -2631,5 +2628,131 @@ describe("Async cursor open (#12)", () => {
     const cursor = await opening;
     assert.ok(cursor.closed);
     await assert.rejects(other.iterateAsync("SELECT 1"), /closed/);
+  });
+});
+
+// 0.5.2: engine v0.5.2 (timestamps of years 0000 to 9999, write conflicts,
+// exact parameter counts)
+describe("0.5.2", () => {
+  let db;
+
+  before(async () => {
+    db = await Database.open("memory://");
+  });
+
+  after(async () => {
+    await db.close();
+  });
+
+  // A Date before 1677-09-21 or after 2262-04-11 has no int64 nanosecond
+  // value; the driver binds it as ISO text, which the engine stores. The
+  // engine hands such a stored value back as RFC 3339 text (a TEXT cell).
+  const far = [
+    [new Date("0001-01-01T00:00:00Z"), "0001-01-01T00:00:00+00:00"],
+    [new Date("1500-06-15T12:00:00.123Z"), "1500-06-15T12:00:00.123+00:00"],
+    [new Date("9999-12-31T23:59:59.999Z"), "9999-12-31T23:59:59.999+00:00"],
+  ];
+
+  it("should bind a Date outside 1677..2262 as text on every parameter path", async () => {
+    await db.exec("CREATE TABLE far (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
+    const [[d1, t1], [d2, t2], [d3, t3]] = far;
+    db.executeSync("INSERT INTO far VALUES ($1, $2)", [1, d1]); // C arena binder
+    db.executeSync("INSERT INTO far VALUES (:id, :ts)", { id: 2, ts: d2 }); // native named
+    await db.execute("INSERT INTO far VALUES ($1, $2)", [3, d3]); // C heap binder (async)
+    const stmt = db.prepare("INSERT INTO far VALUES ($1, $2)");
+    stmt.executeSync([4, d1]);
+    await stmt.execute([5, d2]);
+    stmt.executeBatchSync([[6, d3], [7, d1]]); // JS batch encoder
+    stmt.finalize();
+    const tx = db.beginSync();
+    tx.executeSync("INSERT INTO far VALUES ($1, $2)", [8, d2]);
+    tx.executeBatchSync("INSERT INTO far VALUES ($1, $2)", [[9, d3]]);
+    tx.commitSync();
+    const rows = db.querySync("SELECT id, CAST(ts AS TEXT) AS t FROM far ORDER BY id");
+    assert.deepEqual(
+      rows.map((r) => r.t),
+      [t1, t2, t3, t1, t2, t3, t1, t2, t3],
+    );
+    // the parameter itself is text, so a bare SELECT of it gives the ISO string
+    assert.deepEqual(db.queryOneSync("SELECT $1 AS d", [d2]), { d: "1500-06-15T12:00:00.123Z" });
+    assert.deepEqual(db.queryRawSync("SELECT CAST($1 AS TIMESTAMP) AS d", [d3]).rows, [[t3]]);
+    // the int64 edges themselves still bind as nanoseconds
+    const edge = new Date(-9223372036854);
+    assert.equal(db.queryOneSync("SELECT $1 AS d", [edge]).d.getTime(), edge.getTime());
+    // a year the engine does not store is the engine's error, not a wrapped value
+    assert.throws(
+      () => db.executeSync("INSERT INTO far VALUES ($1, $2)", [10, new Date("+010000-01-01T00:00:00Z")]),
+      /cannot convert value '10000-01-01T00:00:00.000Z'/,
+    );
+  });
+
+  it("should read far timestamps as text and floor the nanosecond edges without rounding up", async () => {
+    await db.exec("CREATE TABLE edges (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
+    await db.execute(
+      "INSERT INTO edges VALUES (1, '1680-01-01 00:00:00.000000001'), (2, '2253-12-31 23:59:59.999999999'), (3, '0001-01-01 00:00:00'), (4, '1500-06-15 12:00:00.123456'), (5, '9999-12-31 23:59:59.999999')",
+    );
+    const want = [
+      "1680-01-01T00:00:00.000Z",
+      "2253-12-31T23:59:59.999Z",
+      "0001-01-01T00:00:00+00:00",
+      "1500-06-15T12:00:00.123456+00:00",
+      "9999-12-31T23:59:59.999999+00:00",
+    ];
+    const show = (rows) => rows.map((r) => (r.ts instanceof Date ? r.ts.toISOString() : r.ts));
+    const sql = "SELECT ts FROM edges ORDER BY id";
+    assert.deepEqual(show(db.querySync(sql)), want); // C row path
+    assert.deepEqual(show(await db.query(sql)), want); // JS parser
+    assert.deepEqual(show([...db.iterate(sql)]), want); // cursor chunks
+    assert.deepEqual(show([...(await db.iterateAsync(sql))]), want);
+    const stmt = db.prepare("SELECT ts FROM edges WHERE id = $1");
+    assert.deepEqual(show([stmt.queryOneSync([2])]), [want[1]]);
+    assert.deepEqual(show([await stmt.queryOne([4])]), [want[3]]);
+    stmt.finalize();
+    assert.equal(typeof db.queryRawSync("SELECT ts FROM edges WHERE id = 3").rows[0][0], "string");
+  });
+
+  it("should report a write conflict and close a transaction whose commit was refused", async () => {
+    await db.exec("CREATE TABLE wc (id INTEGER PRIMARY KEY, n INTEGER)");
+    await db.execute("INSERT INTO wc VALUES (1, 0)");
+    // a statement that meets another transaction's write fails; its transaction stays open
+    const a = db.beginSync();
+    const b = db.beginSync();
+    a.executeSync("UPDATE wc SET n = 1 WHERE id = 1");
+    assert.throws(
+      () => b.executeSync("UPDATE wc SET n = 2 WHERE id = 1"),
+      (err) => err.message.startsWith("write conflict: "),
+    );
+    assert.deepEqual(b.queryOneSync("SELECT n FROM wc WHERE id = 1"), { n: 0 });
+    b.rollbackSync();
+    a.commitSync();
+    assert.deepEqual(db.queryOneSync("SELECT n FROM wc WHERE id = 1"), { n: 1 });
+    // a commit the engine refuses has rolled the transaction back: the handle is gone
+    const c = db.beginSync();
+    const d = db.beginSync();
+    c.executeSync("INSERT INTO wc VALUES (2, 1)");
+    d.executeSync("INSERT INTO wc VALUES (2, 2)");
+    c.commitSync();
+    assert.throws(() => d.commitSync(), /primary key constraint/);
+    assert.throws(() => d.rollbackSync(), /closed/);
+    assert.deepEqual(db.queryOneSync("SELECT n FROM wc WHERE id = 2"), { n: 1 });
+    // the same on the async path
+    const e = await db.begin();
+    const f = await db.begin();
+    await e.execute("INSERT INTO wc VALUES (3, 1)");
+    await f.execute("INSERT INTO wc VALUES (3, 2)");
+    await e.commit();
+    await assert.rejects(f.commit(), /primary key constraint/);
+    await assert.rejects(f.rollback(), /closed/);
+  });
+
+  it("should refuse a positional value the statement has no slot for", async () => {
+    const extra = /takes 1 parameters but 2 were given/;
+    assert.throws(() => db.queryOneSync("SELECT $1 AS a", [1, 2]), extra);
+    assert.throws(() => db.executeSync("SELECT $1 AS a", [1, 2]), extra);
+    await assert.rejects(db.query("SELECT $1 AS a", [1, 2]), extra);
+    const stmt = db.prepare("SELECT $1 AS a");
+    assert.throws(() => stmt.queryOneSync([1, 2]), extra);
+    await assert.rejects(stmt.query([1, 2]), extra);
+    stmt.finalize();
   });
 });
