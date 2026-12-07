@@ -243,6 +243,39 @@ static char* arena_string(napi_env env, napi_value jsval, TextArena* a, size_t* 
   return dst;
 }
 
+/* A Date before 1677-09-21 or after 2262-04-11 has no int64 nanosecond value.
+ * It is bound as ISO 8601 text instead: the engine reads that into a TIMESTAMP
+ * column and in CAST($n AS TIMESTAMP), and stores years 0000 to 9999. */
+#define DATE_MS_NANOS_LIMIT 9223372036854.0
+static int date_fits_nanos(double ms) {
+  return ms >= -DATE_MS_NANOS_LIMIT && ms <= DATE_MS_NANOS_LIMIT;
+}
+
+/* Write a Date's ms since the epoch as YYYY-MM-DDTHH:MM:SS.mmmZ into `dst`
+ * (DATE_ISO_CAP bytes). Civil date from days by Howard Hinnant's algorithm. */
+#define DATE_ISO_CAP 40
+static size_t date_ms_to_iso(double ms, char* dst) {
+  int64_t t = (int64_t)ms; /* a Date's ms is a whole number */
+  int64_t days = t / 86400000, rem = t % 86400000;
+  if (rem < 0) { rem += 86400000; days--; }
+  int64_t z = days + 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  int64_t doe = z - era * 146097;
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int64_t y = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  int64_t mp = (5 * doy + 2) / 153;
+  int64_t d = doy - (153 * mp + 2) / 5 + 1;
+  int64_t m = mp < 10 ? mp + 3 : mp - 9;
+  if (m <= 2) y++;
+  int msec = (int)(rem % 1000); rem /= 1000;
+  int sec = (int)(rem % 60); rem /= 60;
+  int min = (int)(rem % 60), hour = (int)(rem / 60);
+  int n = snprintf(dst, DATE_ISO_CAP, "%04lld-%02lld-%02lldT%02d:%02d:%02d.%03dZ",
+                   (long long)y, (long long)m, (long long)d, hour, min, sec, msec);
+  return n < 0 ? 0 : (size_t)n;
+}
+
 /* Convert a JS value to a StoolapValue; text is copied into `ta`. */
 static int js_to_value(napi_env env, napi_value jsval, StoolapValue* out, TextArena* ta) {
   napi_valuetype vt;
@@ -311,6 +344,15 @@ static int js_to_value(napi_env env, napi_value jsval, StoolapValue* out, TextAr
       double ms;
       napi_get_date_value(env, jsval, &ms);
       if (ms != ms) { out->value_type = T_NULL; out->_padding = 0; out->v.integer = 0; return 0; }
+      if (!date_fits_nanos(ms)) {
+        char* buf = arena_alloc(ta, DATE_ISO_CAP);
+        if (!buf) return -1;
+        out->value_type = T_TEXT;
+        out->_padding = 0;
+        out->v.text.ptr = buf;
+        out->v.text.len = (int64_t)date_ms_to_iso(ms, buf);
+        return 0;
+      }
       out->value_type = T_TIMESTAMP;
       out->_padding = 0;
       out->v.timestamp_nanos = (int64_t)(ms * 1000000.0);
@@ -447,6 +489,17 @@ static int js_to_value_copy(napi_env env, napi_value jsval, StoolapValue* out,
       double ms;
       napi_get_date_value(env, jsval, &ms);
       if (ms != ms) { out->value_type = T_NULL; out->_padding = 0; out->v.integer = 0; return 0; }
+      if (!date_fits_nanos(ms)) {
+        char* buf = malloc(DATE_ISO_CAP);
+        if (!buf) return -1;
+        heap_bufs[*heap_buf_count] = buf;
+        (*heap_buf_count)++;
+        out->value_type = T_TEXT;
+        out->_padding = 0;
+        out->v.text.ptr = buf;
+        out->v.text.len = (int64_t)date_ms_to_iso(ms, buf);
+        return 0;
+      }
       out->value_type = T_TIMESTAMP;
       out->_padding = 0;
       out->v.timestamp_nanos = (int64_t)(ms * 1000000.0);
