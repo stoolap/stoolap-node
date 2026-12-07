@@ -142,14 +142,14 @@ File-based databases persist data to disk using WAL (Write-Ahead Logging) and an
 ```js
 const db = await Database.open('./mydata');
 
-await db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)');
+await db.exec('CREATE TABLE kv (name TEXT UNIQUE, value TEXT)');
 await db.execute('INSERT INTO kv VALUES ($1, $2)', ['hello', 'world']);
 await db.close();
 
 // Reopen: data is still there
 const db2 = await Database.open('./mydata');
-const row = await db2.queryOne('SELECT * FROM kv WHERE key = $1', ['hello']);
-// { key: 'hello', value: 'world' }
+const row = await db2.queryOne('SELECT * FROM kv WHERE name = $1', ['hello']);
+// { name: 'hello', value: 'world' }
 await db2.close();
 ```
 
@@ -444,7 +444,7 @@ All methods throw on errors (invalid SQL, constraint violations, etc.):
 ```js
 // Async
 try {
-  await db.execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+  await db.execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (err) {
   console.error(err.message);
 }
